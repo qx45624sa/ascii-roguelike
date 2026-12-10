@@ -1,380 +1,570 @@
-// The mountain itself: nine connected regions, one quest per seed, gear that gates the
-// way, and a pass that changes behind you. Pure data and rules — no DOM — so the same
-// world can be played in a browser and replayed headlessly for its screenshots.
+// The game's rules and state, with no drawing and no browser in it: the seeded mountain
+// of nine connected regions, the one quest per seed, the gear that gates danger, the
+// foes, and the pass that changes on the way home. step() advances one turn and returns
+// what happened as bit flags, so the caller can react without the world knowing about
+// screens. The autopilot lives here too, so the headless test and the screenshot scenes
+// play by exactly the same rules as a human at the keyboard.
 import {
-  MAP_W, MAP_H, REGION_W, REGION_H, PLAYER_HP, regionOf,
-  T_WALL, T_FLOOR, T_TRAIL, T_TREE, T_STREAM, T_SCREE, T_CHASM, T_SNOW, T_DOOR,
-  T_SIGN, T_SHRINE, T_RELIC, T_ALTAR, T_LAIR, T_START,
-  QUEST_RELIC, QUEST_CURSE, QUEST_BEAST,
+  BAND_COLS, BAND_ROWS, COLS, DRAUGHT_SPOTS, FOES, FOE_COUNTS, GEAR, PLAYER,
+  QUESTS, QUEST_HEAL, REGIONS, ROWS, TURN_CAP,
 } from './config.js';
-import { createRandom } from './random.js';
+import { createRandom, intBelow, pick } from './random.js';
 
-// Re-exported for the renderer, which names the region the adventurer stands in.
-export { regionOf } from './config.js';
-import { ENEMIES, ENEMY_REGIONS, GEAR_ITEMS, QUEST_REGIONS, CLUE_TEXT } from './entities.js';
-import { enemyWillApproach, strikeEnemy, strikePlayer, quaffDraught } from './combat.js';
+export const EVENT_HIT = 1;
+export const EVENT_OVER = 2;
+export const EVENT_QUEST = 4;
+export const EVENT_CHANGE = 8;
+export const EVENT_PICKUP = 16;
 
-const DIRS = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+/** Tiles: '#': wall, '.': floor, '+': door, ':': dark (torch), '=': chasm (rope),
+ *  '^': ice (boots), '*': snow (cloak), 'H': hearth, 'T': signpost, '?': old note. */
+const GATED = { ':': 'torch', '=': 'rope', '^': 'boots', '*': 'cloak' };
 
-function regionRect(region) {
-  const col = (region - 1) % 3;
-  const row = Math.floor((region - 1) / 3);
-  return { x0: col * REGION_W + 1, x1: col * REGION_W + REGION_W - 2, y0: row * REGION_H + 1, y1: row * REGION_H + REGION_H - 2 };
+/** The region id of a tile, from its band. */
+export function regionAt(x, y) {
+  let bandRow = 0;
+  let bandCol = 0;
+  for (let i = 0; i < 3; i += 1) {
+    if (y >= BAND_ROWS[i] && y < BAND_ROWS[i + 1]) bandRow = i;
+    if (x >= BAND_COLS[i] && x < BAND_COLS[i + 1]) bandCol = i;
+  }
+  const found = REGIONS.find((r) => r.band[0] === bandRow && r.band[1] === bandCol);
+  return found ? found.id : 1;
 }
 
-export function createWorld(random, seed) {
-  const quest = [QUEST_RELIC, QUEST_CURSE, QUEST_BEAST][seed % 3];
-  const questRegion = QUEST_REGIONS[quest];
+export function regionName(id) {
+  const found = REGIONS.find((r) => r.id === id);
+  return found ? found.name : 'the pass';
+}
+
+function inBounds(x, y) {
+  return x >= 0 && x < COLS && y >= 0 && y < ROWS;
+}
+
+const DIRS8 = [[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
+const DIRS4 = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+
+export function createWorld(seed) {
+  const random = createRandom(seed);
   const grid = [];
-  for (let y = 0; y < MAP_H; y += 1) grid.push(new Array(MAP_W).fill(T_WALL));
+  for (let y = 0; y < ROWS; y += 1) grid.push(new Array(COLS).fill('#'));
 
-  // Carve the nine regions out of the mountain.
-  for (let region = 1; region <= 9; region += 1) {
-    const r = regionRect(region);
-    for (let y = r.y0; y <= r.y1; y += 1) {
-      for (let x = r.x0; x <= r.x1; x += 1) grid[y][x] = T_FLOOR;
-    }
-  }
-  // Doors between neighbours: one gap in each shared wall, seeded.
-  const doors = [];
-  for (let row = 0; row < 3; row += 1) {
-    for (let col = 0; col < 2; col += 1) {
-      const y = row * REGION_H + 1 + random.int(2, REGION_H - 4);
-      const x = (col + 1) * REGION_W - 1;
-      grid[y][x] = T_DOOR;
-      grid[y][x + 1] = T_DOOR;
-      doors.push({ x, y, vertical: false });
-    }
-  }
-  for (let col = 0; col < 3; col += 1) {
-    for (let row = 0; row < 2; row += 1) {
-      const x = col * REGION_W + 1 + random.int(2, REGION_W - 4);
-      const y = (row + 1) * REGION_H - 1;
-      grid[y][x] = T_DOOR;
-      grid[y + 1][x] = T_DOOR;
-      doors.push({ x, y, vertical: true });
-    }
-  }
-  // The old trail: a winding path from the trailhead through every door, for the eye to follow.
-  let tx = 4;
-  let ty = 6;
-  const trailTo = (x, y) => {
-    while (tx !== x) { tx += Math.sign(x - tx); if (grid[ty][tx] === T_FLOOR) grid[ty][tx] = T_TRAIL; }
-    while (ty !== y) { ty += Math.sign(y - ty); if (grid[ty][tx] === T_FLOOR) grid[ty][tx] = T_TRAIL; }
-  };
-  for (const d of doors) trailTo(d.x, d.y);
+  const questKey = pick(random, ['relic', 'curse', 'beast']);
+  const quest = QUESTS[questKey];
 
-  // Region character: trees everywhere, a stream, scree, a chasm, snow on the high ground.
-  const scatter = (region, glyph, count) => {
-    const r = regionRect(region);
-    let placed = 0;
-    let guard = 0;
-    while (placed < count && guard < 400) {
-      guard += 1;
-      const x = random.int(r.x0, r.x1);
-      const y = random.int(r.y0, r.y1);
-      if (grid[y][x] === T_FLOOR) { grid[y][x] = glyph; placed += 1; }
+  // ---- rooms: one per region, a seeded rectangle inside its band ----
+  const rooms = {};
+  for (const region of REGIONS) {
+    const [br, bc] = region.band;
+    const bx0 = BAND_COLS[bc];
+    const bx1 = BAND_COLS[bc + 1];
+    const by0 = BAND_ROWS[br];
+    const by1 = BAND_ROWS[br + 1];
+    const w = 15 + intBelow(random, 6);
+    const h = 5 + intBelow(random, 2);
+    const x0 = bx0 + 1 + intBelow(random, Math.max(1, bx1 - bx0 - w - 1));
+    const y0 = by0 + 1 + intBelow(random, Math.max(1, by1 - by0 - h - 1));
+    const rect = { x0, y0, x1: x0 + w - 1, y1: y0 + h - 1 };
+    rooms[region.id] = rect;
+    for (let y = rect.y0; y <= rect.y1; y += 1) {
+      for (let x = rect.x0; x <= rect.x1; x += 1) grid[y][x] = '.';
     }
-  };
-  for (let region = 1; region <= 9; region += 1) scatter(region, T_TREE, random.int(7, 11));
-  for (let y = 2; y <= 11; y += 1) if (grid[y][60] === T_FLOOR) grid[y][60] = T_STREAM;
-  scatter(5, T_SCREE, 14);
-  scatter(5, T_SCREE, 6);
-  for (let x = 54; x <= 61; x += 1) if (grid[20][x] === T_FLOOR) grid[20][x] = T_CHASM;
-  scatter(9, T_SNOW, 16);
-  scatter(8, T_SNOW, 6);
+  }
+
+  // ---- corridors: L-shaped, between consecutive rooms in the climbing order ----
+  const rockfallDoors = [];
+  function carveCorridor(a, b) {
+    const ra = rooms[a];
+    const rb = rooms[b];
+    const sameRow = REGIONS.find((r) => r.id === a).band[0] === REGIONS.find((r) => r.id === b).band[0];
+    let doorA;
+    let doorB;
+    if (sameRow) {
+      const ya = Math.round((ra.y0 + ra.y1) / 2);
+      const yb = Math.round((rb.y0 + rb.y1) / 2);
+      if (rb.x0 > ra.x1) {
+        doorA = { x: ra.x1 + 1, y: ya };
+        doorB = { x: rb.x0 - 1, y: yb };
+      } else {
+        doorA = { x: ra.x0 - 1, y: ya };
+        doorB = { x: rb.x1 + 1, y: yb };
+      }
+      for (let x = Math.min(doorA.x, doorB.x); x <= Math.max(doorA.x, doorB.x); x += 1) grid[doorA.y][x] = '.';
+      for (let y = Math.min(doorA.y, doorB.y); y <= Math.max(doorA.y, doorB.y); y += 1) grid[y][doorB.x] = '.';
+    } else {
+      const xa = Math.round((ra.x0 + ra.x1) / 2);
+      const xb = Math.round((rb.x0 + rb.x1) / 2);
+      if (rb.y0 > ra.y1) {
+        doorA = { x: xa, y: ra.y1 + 1 };
+        doorB = { x: xb, y: rb.y0 - 1 };
+      } else {
+        doorA = { x: xa, y: ra.y0 - 1 };
+        doorB = { x: xb, y: rb.y1 + 1 };
+      }
+      for (let y = Math.min(doorA.y, doorB.y); y <= Math.max(doorA.y, doorB.y); y += 1) grid[y][doorA.x] = '.';
+      for (let x = Math.min(doorA.x, doorB.x); x <= Math.max(doorA.x, doorB.x); x += 1) grid[doorB.y][x] = '.';
+    }
+    grid[doorA.y][doorA.x] = '+';
+    grid[doorB.y][doorB.x] = '+';
+    return { doorA, doorB };
+  }
+  for (let i = 1; i < 9; i += 1) {
+    const doors = carveCorridor(i, i + 1);
+    if (i === 4) rockfallDoors.push(doors.doorA, doors.doorB);
+  }
+
+  // ---- the goat track: a wall gap between region 5 and region 2, shut until the quest is done ----
+  // Pick a column whose gap rows are all still wall, so no corridor already opened it.
+  const r5 = rooms[5];
+  const r2 = rooms[2];
+  const loX = Math.max(r5.x0, r2.x0);
+  const hiX = Math.min(r5.x1, r2.x1);
+  let trackX = Math.round((loX + hiX) / 2);
+  for (let x = loX; x <= hiX; x += 1) {
+    let clear = true;
+    for (let y = r5.y1 + 1; y < r2.y0; y += 1) if (grid[y][x] !== '#') clear = false;
+    if (clear) {
+      trackX = x;
+      break;
+    }
+  }
+  const trackTiles = [];
+  for (let y = r5.y1 + 1; y < r2.y0; y += 1) trackTiles.push({ x: trackX, y });
+
+  // ---- gated terrain: a dark band in 4, a chasm in 6, ice in 7, snow in 8 ----
+  const r4 = rooms[4];
+  const darkX = r4.x0 + Math.floor((r4.x1 - r4.x0) / 2);
+  for (let y = r4.y0; y <= r4.y1; y += 1) {
+    grid[y][darkX] = ':';
+    grid[y][darkX + 1] = ':';
+  }
+  const r6 = rooms[6];
+  const chasmY = r6.y0 + Math.floor((r6.y1 - r6.y0) / 2);
+  for (let x = r6.x0; x <= r6.x1; x += 1) {
+    grid[chasmY][x] = '=';
+    grid[chasmY + 1][x] = '=';
+  }
+
+  function floorTileIn(regionId, avoid) {
+    const rect = rooms[regionId];
+    for (let tries = 0; tries < 200; tries += 1) {
+      const x = rect.x0 + intBelow(random, rect.x1 - rect.x0 + 1);
+      const y = rect.y0 + intBelow(random, rect.y1 - rect.y0 + 1);
+      if (grid[y][x] !== '.') continue;
+      if (avoid && avoid.some((t) => t.x === x && t.y === y)) continue;
+      return { x, y };
+    }
+    return { x: rect.x0, y: rect.y0 };
+  }
+
+  // ---- gear, placed before its gate, on the near side of it ----
+  const items = [];
+  const gearSpots = {};
+  for (const key of ['torch', 'rope', 'boots', 'cloak']) {
+    const spec = GEAR[key];
+    let spot;
+    if (key === 'boots') {
+      spot = { x: r6.x0 + 1, y: r6.y1 - 1 };
+      if (grid[spot.y][spot.x] !== '.') spot = floorTileIn(6);
+    } else if (key === 'cloak') {
+      const r7 = rooms[7];
+      const doorY = Math.round((rooms[6].y0 + rooms[6].y1) / 2);
+      spot = { x: r7.x0 + 1, y: Math.min(Math.max(doorY, r7.y0), r7.y1) };
+      if (grid[spot.y][spot.x] !== '.') spot = floorTileIn(7);
+    } else {
+      spot = floorTileIn(spec.region);
+    }
+    gearSpots[key] = spot;
+    items.push({ kind: 'gear', gear: key, x: spot.x, y: spot.y });
+  }
+
+  // ---- draughts, the signpost, the old note, the hearth ----
+  for (const regionId of DRAUGHT_SPOTS) {
+    const spot = floorTileIn(regionId, items);
+    items.push({ kind: 'draught', x: spot.x, y: spot.y });
+  }
+  const r1 = rooms[1];
+  const hearth = { x: Math.round((r1.x0 + r1.x1) / 2), y: Math.round((r1.y0 + r1.y1) / 2) };
+  grid[hearth.y][hearth.x] = 'H';
+  const signpost = floorTileIn(2, items);
+  grid[signpost.y][signpost.x] = 'T';
+  const note = floorTileIn(4, items);
+  grid[note.y][note.x] = '?';
+
+  // ---- ice in 7 and snow in 8, scattered on plain floor away from doors and gear ----
+  // `placed` is the items list to keep clear: the build's own list while generating,
+  // the live list when the storm moves in after the quest.
+  function scatter(regionId, glyph, chance, placed) {
+    const rect = rooms[regionId];
+    for (let y = rect.y0; y <= rect.y1; y += 1) {
+      for (let x = rect.x0; x <= rect.x1; x += 1) {
+        if (grid[y][x] !== '.') continue;
+        if (placed.some((it) => it.x === x && it.y === y)) continue;
+        if (random() < chance) grid[y][x] = glyph;
+      }
+    }
+  }
+  scatter(7, '^', 0.25, items);
+  scatter(8, '*', 0.3, items);
+
+  // ---- the quest's target, on the Summit ----
+  const r9 = rooms[9];
+  const target = { x: Math.round((r9.x0 + r9.x1) / 2), y: Math.round((r9.y0 + r9.y1) / 2) };
+  if (questKey === 'relic') grid[target.y][target.x] = '$';
+  else if (questKey === 'curse') grid[target.y][target.x] = 'A';
+
+  // ---- foes ----
+  const enemies = [];
+  function spawnFoe(kind, regionId) {
+    const spec = FOES[kind];
+    const spot = floorTileIn(regionId);
+    enemies.push({
+      kind, glyph: spec.glyph, name: spec.name,
+      x: spot.x, y: spot.y, hp: spec.hp, maxHp: spec.hp, atk: spec.atk, range: spec.range,
+    });
+  }
+  const wolfRegions = [2, 3, 3, 4, 2];
+  for (let i = 0; i < FOE_COUNTS.wolf; i += 1) spawnFoe('wolf', wolfRegions[i]);
+  const banditRegions = [5, 6, 5, 6];
+  for (let i = 0; i < FOE_COUNTS.bandit; i += 1) spawnFoe('bandit', banditRegions[i]);
+  spawnFoe('wraith', 8);
+  spawnFoe('wraith', 9);
+  if (questKey === 'beast') {
+    enemies.push({
+      kind: 'beast', glyph: FOES.beast.glyph, name: FOES.beast.name,
+      x: target.x, y: target.y, hp: FOES.beast.hp, maxHp: FOES.beast.hp,
+      atk: FOES.beast.atk, range: FOES.beast.range,
+    });
+  }
 
   const state = {
-    seed, quest, questRegion, rng: random,
-    clue: CLUE_TEXT[quest],
-    grid,
-    player: { x: 4, y: 6, hp: PLAYER_HP, maxHp: PLAYER_HP },
-    start: { x: 4, y: 6 },
-    enemies: [],
-    items: [],
-    log: [],
-    turns: 0,
-    kills: 0,
-    regionsVisited: new Set([1]),
-    questDone: false,
-    changed: false,
-    over: false,
-    outcome: null,
-    cause: '',
-    draughts: 1, // one draught in the pack from the start: drink early, not late
+    seed, quest: questKey, questName: quest.name, questTarget: quest.target,
+    grid, rooms, hearth, signpost, trackTiles, rockfallDoors, target,
+    player: { x: hearth.x, y: hearth.y },
+    hp: PLAYER.hp, maxHp: PLAYER.hp, atk: PLAYER.atk,
+    draughts: PLAYER.draughts,
     gear: { torch: false, rope: false, boots: false, cloak: false },
-    hermitMet: false,
-    signRead: false,
+    items, enemies,
+    turns: 0, kills: 0, questDone: false, clueKnown: false, changed: false,
+    over: false, won: false, outcome: '',
+    log: [`Seed ${seed}. Quest: ${quest.name}.`, 'A signpost stands in the Foothills — it knows the true clue.'],
   };
-  grid[6][4] = T_START;
-  grid[5][6] = T_SIGN;
-  grid[8][10] = T_SHRINE;
 
-  const freeTile = (region) => {
-    const r = regionRect(region);
-    for (let guard = 0; guard < 400; guard += 1) {
-      const x = random.int(r.x0, r.x1);
-      const y = random.int(r.y0, r.y1);
-      if (grid[y][x] === T_FLOOR) return { x, y };
-    }
-    return { x: r.x0, y: r.y0 };
-  };
-  // Gear, one piece per region, on the way up.
-  for (const g of GEAR_ITEMS) {
-    const at = freeTile(g.region);
-    state.items.push({ ...g, x: at.x, y: at.y, kind: 'gear' });
+  function log(message) {
+    state.log.push(message);
+    if (state.log.length > 40) state.log.shift();
   }
-  // Draughts to find: three, spread across the pass.
-  for (const region of [2, 5, 8]) {
-    const at = freeTile(region);
-    state.items.push({ gear: 'draught', glyph: '!', region, line: 'A healing draught, stoppered tight.', x: at.x, y: at.y, kind: 'draught' });
-  }
-  // The quest itself, in its region.
-  const target = freeTile(questRegion);
-  state.target = { ...target, kind: quest };
-  if (quest === QUEST_RELIC) grid[target.y][target.x] = T_RELIC;
-  else if (quest === QUEST_CURSE) grid[target.y][target.x] = T_ALTAR;
-  // Enemies, one per named region, plus a doorway ambush: two wolves at the region 3–4 door.
-  const spawn = (kind, region) => {
-    const at = freeTile(region);
-    const def = ENEMIES[kind];
-    state.enemies.push({ kind, glyph: def.glyph, name: def.name, hp: def.hp, atk: def.atk, range: def.range, x: at.x, y: at.y, dead: false });
-  };
-  for (const [kind, regions] of Object.entries(ENEMY_REGIONS)) {
-    for (const region of regions) spawn(kind, region);
-  }
-  if (quest === QUEST_BEAST) {
-    // The beast dens on the quest tile itself: the target is the fight, not an
-    // empty floor the pilot would stand on while the beast wanders off.
-    const def = ENEMIES.beast;
-    state.enemies.push({ kind: 'beast', glyph: def.glyph, name: def.name, hp: def.hp, atk: def.atk, range: def.range, x: target.x, y: target.y, dead: false });
-    grid[target.y][target.x] = T_LAIR;
-  }
-  const ambushDoor = doors.find((d) => !d.vertical && d.x === 51) ?? doors[0];
-  state.enemies.push({ kind: 'wolf', glyph: 'w', name: 'Grey Wolf', hp: 6, atk: 2, range: 5, x: ambushDoor.x - 1, y: ambushDoor.y, dead: false });
-  state.enemies.push({ kind: 'wolf', glyph: 'w', name: 'Grey Wolf', hp: 6, atk: 2, range: 5, x: ambushDoor.x + 2, y: ambushDoor.y + 1, dead: false });
-  // The hermit, who knows the way.
-  state.hermit = { x: 30, y: 8 };
-  state.log.push(`Seed ${seed}. Quest: ${state.quest === QUEST_RELIC ? 'Recover the Sun Relic' : state.quest === QUEST_CURSE ? 'Break the Stone Curse' : 'Drive out the Pale Beast'}.`);
-  state.log.push('Read the signpost (Y) — or ask the hermit (h) — for a true clue.');
-  return state;
-}
 
-/** Can the player stand on this tile with the gear they carry? */
-export function walkable(state, x, y) {
-  if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) return false;
-  const t = state.grid[y][x];
-  if (t === T_WALL || t === T_TREE) return false;
-  if (t === T_SCREE && !state.gear.boots) return false;
-  if (t === T_CHASM && !state.gear.rope) return false;
-  return true;
-}
-
-/** The pass changes behind you: rockfall, storm and new wraiths on the way back. */
-function changePass(state) {
-  if (state.changed) return;
-  state.changed = true;
-  const rng = state.rng;
-  let blocked = 0;
-  let guard = 0;
-  // Rockfall: floor tiles along the old trail become wall.
-  while (blocked < 14 && guard < 800) {
-    guard += 1;
-    const x = 2 + rng.int(0, MAP_W - 5);
-    const y = 2 + rng.int(0, MAP_H - 5);
-    if (state.grid[y][x] === T_TRAIL || state.grid[y][x] === T_FLOOR) {
-      if (Math.abs(x - state.player.x) + Math.abs(y - state.player.y) < 4) continue;
-      if (x === state.start.x && y === state.start.y) continue;
-      state.grid[y][x] = T_WALL;
-      blocked += 1;
-    }
+  function tileAt(x, y) {
+    return inBounds(x, y) ? grid[y][x] : '#';
   }
-  // The storm spreads snow through the high regions.
-  for (let i = 0; i < 10; i += 1) {
-    const x = 52 + rng.int(0, 23);
-    const y = 1 + rng.int(0, 25);
-    if (state.grid[y][x] === T_FLOOR) state.grid[y][x] = T_SNOW;
-  }
-  // Wraiths gather near the trailhead — two, not three, so the way home stays a fight
-  // and not a wall.
-  for (const [x, y] of [[12, 4], [8, 10]]) {
-    state.enemies.push({ kind: 'wraith', glyph: 's', name: 'Snow Wraith', hp: 12, atk: 3, range: 5, x, y, dead: false });
-  }
-  state.log.push('The mountain stirs! Rockfall blocks the old trail; the storm comes down.');
-  state.log.push('Something cold is waiting near the trailhead. Find another way home.');
-}
 
-/** One keyboard turn: move, bump-attack, wait or drink. Returns the log lines it made. */
-export function stepTurn(state, dx, dy, action) {
-  if (state.over) return [];
-  const lines = [];
-  const p = state.player;
+  function passableForPlayer(x, y) {
+    const tile = tileAt(x, y);
+    if (tile === '#') return false;
+    const gate = GATED[tile];
+    if (gate && !state.gear[gate]) return false;
+    return true;
+  }
 
-  if (action === 'quaff') {
-    lines.push(...quaffDraught(state));
-    state.turns += 1;
-  } else if (dx === 0 && dy === 0) {
-    lines.push('You catch your breath and listen.');
-    state.turns += 1;
-  } else {
-    const nx = p.x + dx;
-    const ny = p.y + dy;
-    const foe = state.enemies.find((e) => !e.dead && e.x === nx && e.y === ny);
-    if (foe) {
-      lines.push(...strikeEnemy(state, foe));
-      state.turns += 1;
-      if (state.quest === QUEST_BEAST && foe.kind === 'beast' && foe.dead) completeQuest(state);
-    } else if (nx === state.hermit.x && ny === state.hermit.y) {
-      lines.push(`The hermit nods: "${state.clue}"`);
-      state.hermitMet = true;
-      state.turns += 1;
-    } else if (!walkable(state, nx, ny)) {
-      const t = state.grid[ny]?.[nx];
-      if (t === T_SCREE) lines.push('Scree, loose as gravel. Climbing boots would hold.');
-      else if (t === T_CHASM) lines.push('A chasm yawns. A rope would carry you across.');
-      else lines.push('The mountain does not move.');
-      return lines; // a blocked step costs no turn
-    } else {
-      p.x = nx;
-      p.y = ny;
-      state.turns += 1;
-      state.regionsVisited.add(regionOf(nx, ny));
-      // Pick up what lies here.
-      const item = state.items.find((it) => it.x === nx && it.y === ny);
-      if (item) {
-        if (item.kind === 'gear') {
-          state.gear[item.gear] = true;
-          lines.push(item.line);
-        } else {
-          state.draughts += 1;
-          lines.push('You pocket a healing draught.');
+  function enemyAt(x, y) {
+    return state.enemies.find((e) => e.x === x && e.y === y) ?? null;
+  }
+
+  /** Shortest path, 8-way, from `from` to `to` (excluding `from`, including `to`), or null. */
+  function findPath(from, to, passable) {
+    if (from.x === to.x && from.y === to.y) return [];
+    const key = (x, y) => y * COLS + x;
+    const prev = new Map();
+    const seen = new Set([key(from.x, from.y)]);
+    const queue = [{ x: from.x, y: from.y }];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      for (const [dx, dy] of DIRS8) {
+        const nx = cur.x + dx;
+        const ny = cur.y + dy;
+        if (!inBounds(nx, ny) || seen.has(key(nx, ny))) continue;
+        if (!passable(nx, ny)) continue;
+        // No cutting corners through two walls on a diagonal.
+        if (dx !== 0 && dy !== 0 && (!passable(cur.x + dx, cur.y) || !passable(cur.x, cur.y + dy))) continue;
+        seen.add(key(nx, ny));
+        prev.set(key(nx, ny), cur);
+        if (nx === to.x && ny === to.y) {
+          const path = [];
+          let node = { x: nx, y: ny };
+          while (!(node.x === from.x && node.y === from.y)) {
+            path.unshift(node);
+            node = prev.get(key(node.x, node.y));
+          }
+          return path;
         }
-        state.items = state.items.filter((it) => it !== item);
+        queue.push({ x: nx, y: ny });
       }
-      if (state.grid[ny][nx] === T_SIGN && !state.signRead) {
-        state.signRead = true;
-        lines.push(`The signpost reads: "${state.clue}"`);
+    }
+    return null;
+  }
+
+  function playerPassable(x, y) {
+    return passableForPlayer(x, y);
+  }
+
+  function applyPassChange() {
+    state.changed = true;
+    for (const door of rockfallDoors) grid[door.y][door.x] = '#';
+    for (const tile of trackTiles) grid[tile.y][tile.x] = '.';
+    // The storm moves in over the snowfield.
+    scatter(8, '*', 0.2, state.items);
+    // Wraiths wait near home.
+    for (let i = 0; i < 2; i += 1) {
+      const spot = floorTileIn(2);
+      enemies.push({
+        kind: 'wraith', glyph: FOES.wraith.glyph, name: FOES.wraith.name,
+        x: spot.x, y: spot.y, hp: FOES.wraith.hp, maxHp: FOES.wraith.hp,
+        atk: FOES.wraith.atk, range: FOES.wraith.range,
+      });
+    }
+    log('THE PASS HAS CHANGED: rockfall blocks the old trail; a goat track opens below; wraiths wait near home.');
+  }
+
+  function completeQuest() {
+    state.questDone = true;
+    state.hp = Math.min(state.maxHp, state.hp + QUEST_HEAL);
+    log(`Quest complete: ${quest.name}. +${QUEST_HEAL} HP. The mountain answers — the way home has changed.`);
+    applyPassChange();
+  }
+
+  function collectAt(x, y) {
+    let events = 0;
+    const tile = tileAt(x, y);
+    if (tile === 'T' && !state.clueKnown) {
+      state.clueKnown = true;
+      log(`The signpost reads: TRUE CLUE — ${quest.name}: ${quest.target}.`);
+    } else if (tile === '?') {
+      grid[y][x] = '.';
+      log('A weathered note claims the prize lies in the Pinewood. The signpost said otherwise.');
+    } else if (tile === '$' && questKey === 'relic') {
+      grid[y][x] = '.';
+      log('You lift the Sky Relic. It is warm as a coal.');
+      completeQuest();
+      events |= EVENT_QUEST | EVENT_CHANGE;
+    } else if (tile === 'A' && questKey === 'curse') {
+      grid[y][x] = '.';
+      log('You break the cursed shrine. The wind drops all at once.');
+      completeQuest();
+      events |= EVENT_QUEST | EVENT_CHANGE;
+    }
+    const itemIndex = state.items.findIndex((it) => it.x === x && it.y === y);
+    if (itemIndex !== -1) {
+      const item = state.items[itemIndex];
+      state.items.splice(itemIndex, 1);
+      if (item.kind === 'gear') {
+        state.gear[item.gear] = true;
+        log(`You take the ${GEAR[item.gear].name} — it opens ${GEAR[item.gear].gates}.`);
+      } else if (item.kind === 'draught') {
+        state.draughts += 1;
+        log('You pocket a draught (+1).');
       }
-      // The quest, taken where it waits.
-      if (!state.questDone && nx === state.target.x && ny === state.target.y) {
-        if (state.quest === QUEST_RELIC) {
-          state.questDone = true;
-          lines.push('You lift the Sun Relic. It is warm as a held coal.');
-          completeQuest(state);
-        } else if (state.quest === QUEST_CURSE) {
-          if (state.gear.torch) {
-            state.questDone = true;
-            lines.push('You set the torch to the altar. The Stone Curse cracks and lets go.');
-            completeQuest(state);
-          } else {
-            lines.push('The altar is cold and shut. It wants light — a torch would break it.');
+      events |= EVENT_PICKUP;
+    }
+    return events;
+  }
+
+  function enemiesAct() {
+    let events = 0;
+    for (const foe of [...state.enemies]) {
+      if (state.over) break;
+      if (foe.hp <= 0) continue;
+      const dx = state.player.x - foe.x;
+      const dy = state.player.y - foe.y;
+      const cheb = Math.max(Math.abs(dx), Math.abs(dy));
+      if (cheb <= 1) {
+        state.hp -= foe.atk;
+        log(`The ${foe.name} hits you for ${foe.atk}. (${Math.max(0, state.hp)} HP)`);
+        events |= EVENT_HIT;
+        if (state.hp <= 0) {
+          state.hp = 0;
+          state.over = true;
+          state.won = false;
+          state.outcome = `Slain by ${foe.name === 'the Beast' ? 'the Beast' : `a ${foe.name}`} on turn ${state.turns}.`;
+          log('THE MOUNTAIN KEEPS YOU.');
+          events |= EVENT_OVER;
+          break;
+        }
+        continue;
+      }
+      let step = null;
+      if (cheb <= foe.range) {
+        const path = findPath({ x: foe.x, y: foe.y }, { x: state.player.x, y: state.player.y },
+          (x, y) => tileAt(x, y) !== '#' && !enemyAt(x, y));
+        if (path && path.length > 1) step = path[0];
+        else if (path && path.length === 1) step = null; // adjacent: handled above
+      }
+      if (!step && random() < 0.5) {
+        const [wx, wy] = DIRS8[intBelow(random, DIRS8.length)];
+        const nx = foe.x + wx;
+        const ny = foe.y + wy;
+        if (inBounds(nx, ny) && tileAt(nx, ny) !== '#' && !enemyAt(nx, ny)
+          && !(nx === state.player.x && ny === state.player.y)) {
+          step = { x: nx, y: ny };
+        }
+      }
+      if (step) {
+        foe.x = step.x;
+        foe.y = step.y;
+      }
+    }
+    return events;
+  }
+
+  function step(action) {
+    if (state.over) return 0;
+    let events = 0;
+    const player = state.player;
+    if (action.type === 'drink') {
+      if (state.draughts > 0 && state.hp < state.maxHp) {
+        state.draughts -= 1;
+        state.hp = Math.min(state.maxHp, state.hp + PLAYER.draughtHeal);
+        log(`You drink a draught. +${PLAYER.draughtHeal} HP. (${state.hp} HP, ${state.draughts} left)`);
+        state.turns += 1;
+        events |= enemiesAct();
+      }
+      return events;
+    }
+    if (action.type === 'wait') {
+      state.turns += 1;
+      events |= enemiesAct();
+      return events;
+    }
+    if (action.type !== 'move') return 0;
+    const tx = player.x + action.dx;
+    const ty = player.y + action.dy;
+    if (!inBounds(tx, ty) || !passableForPlayer(tx, ty)) return 0;
+    const foe = enemyAt(tx, ty);
+    if (foe) {
+      foe.hp -= state.atk;
+      state.turns += 1;
+      if (foe.hp <= 0) {
+        state.enemies = state.enemies.filter((e) => e !== foe);
+        state.kills += 1;
+        log(`You slay ${foe.name === 'the Beast' ? 'the Beast' : `the ${foe.name}`}!`);
+        if (foe.kind === 'beast' && questKey === 'beast') {
+          completeQuest();
+          events |= EVENT_QUEST | EVENT_CHANGE;
+        }
+      } else {
+        log(`You hit the ${foe.name} for ${state.atk}. (${Math.max(0, foe.hp)} HP left)`);
+      }
+      events |= enemiesAct();
+      return events;
+    }
+    player.x = tx;
+    player.y = ty;
+    state.turns += 1;
+    events |= collectAt(tx, ty);
+    if (!state.over && state.questDone && tx === hearth.x && ty === hearth.y) {
+      state.over = true;
+      state.won = true;
+      state.outcome = `YOU CAME HOME — ${state.turns} turns, ${state.kills} foes.`;
+      log('YOU CAME HOME.');
+      events |= EVENT_OVER;
+      return events;
+    }
+    events |= enemiesAct();
+    if (state.turns >= TURN_CAP && !state.over) {
+      state.over = true;
+      state.won = false;
+      state.outcome = `Lost on the mountain after ${TURN_CAP} turns.`;
+      events |= EVENT_OVER;
+    }
+    return events;
+  }
+
+  function reset() {
+    // A fresh world is a fresh build from the same seed: copy the new state's
+    // values in (the grid in place, so the closure's reference stays valid).
+    const fresh = createWorld(seed).state;
+    for (let y = 0; y < ROWS; y += 1) grid[y] = [...fresh.grid[y]];
+    for (const key of Object.keys(fresh)) {
+      if (key !== 'grid') state[key] = fresh[key];
+    }
+  }
+
+  /** The autopilot: one action for this turn, by the same rules a player would use. */
+  function autopilotAction() {
+    if (state.over) return { type: 'wait' };
+    const player = state.player;
+    // Drink before dying.
+    if (state.hp <= PLAYER.lowHp && state.draughts > 0) return { type: 'drink' };
+    // An adjacent foe: fight it unless too hurt to stand, then run.
+    const adjacent = state.enemies.filter((e) => Math.max(Math.abs(e.x - player.x), Math.abs(e.y - player.y)) <= 1);
+    if (adjacent.length > 0) {
+      // Fight the weakest neighbour only when the fight is survivable: the foe
+      // gets (rounds to kill it − 1) free hits, so the player must stand that
+      // much damage and still walk away. Otherwise drink, or run.
+      const weakest = [...adjacent].sort((a, b) => a.hp - b.hp)[0];
+      const rounds = Math.ceil(weakest.hp / state.atk);
+      const cost = (rounds - 1) * weakest.atk;
+      if (state.hp - cost > 4 || weakest.hp <= state.atk) {
+        return { type: 'move', dx: weakest.x - player.x, dy: weakest.y - player.y };
+      }
+      if (state.draughts > 0 && state.hp < state.maxHp) return { type: 'drink' };
+      let best = null;
+      let bestScore = -Infinity;
+      for (const [dx, dy] of DIRS8) {
+        const nx = player.x + dx;
+        const ny = player.y + dy;
+        if (!passableForPlayer(nx, ny) || enemyAt(nx, ny)) continue;
+        const dist = Math.min(...state.enemies.map((e) => Math.max(Math.abs(e.x - nx), Math.abs(e.y - ny))));
+        if (dist > bestScore) {
+          bestScore = dist;
+          best = { type: 'move', dx, dy };
+        }
+      }
+      return best ?? { type: 'wait' };
+    }
+    // The objective: the next gear the pass demands, then the quest, then home.
+    let objective = null;
+    if (!state.questDone) {
+      for (const key of ['torch', 'rope', 'boots', 'cloak']) {
+        if (!state.gear[key]) {
+          const item = state.items.find((it) => it.kind === 'gear' && it.gear === key);
+          if (item) {
+            objective = { x: item.x, y: item.y };
+            break;
           }
         }
       }
-      // Snow bites without a cloak.
-      if (state.grid[ny][nx] === T_SNOW && !state.gear.cloak) {
-        p.hp -= 1;
-        lines.push('The snow bites (-1).');
-        if (p.hp <= 0) {
-          p.hp = 0;
-          state.over = true;
-          state.outcome = 'frozen';
-          state.cause = `Frozen in the snowfields of region ${regionOf(nx, ny)}, ${state.turns} turns in.`;
+      if (!objective) {
+        if (questKey === 'beast') {
+          const beast = state.enemies.find((e) => e.kind === 'beast');
+          if (beast) objective = { x: beast.x, y: beast.y };
         }
+        if (!objective) objective = { x: target.x, y: target.y };
       }
-      // Home, quest done: the run is won.
-      if (!state.over && state.questDone && nx === state.start.x && ny === state.start.y) {
-        state.over = true;
-        state.outcome = 'won';
-        state.cause = `Home at the trailhead, quest done in ${state.turns} turns, ${state.kills} foes faced down.`;
-      }
+    } else {
+      objective = { x: hearth.x, y: hearth.y };
     }
+    const path = findPath({ x: player.x, y: player.y }, objective, (x, y) => {
+      if (!passableForPlayer(x, y)) return false;
+      return true;
+    });
+    if (!path || path.length === 0) return { type: 'wait' };
+    const next = path[0];
+    return { type: 'move', dx: next.x - player.x, dy: next.y - player.y };
   }
 
-  if (!state.over) moveEnemies(state, lines);
-  state.log.push(...lines);
-  if (state.log.length > 40) state.log.splice(0, state.log.length - 40);
-  return lines;
-}
-
-function completeQuest(state) {
-  state.questDone = true;
-  // The quest's warmth steadies the climber: a little health back for the way home.
-  const mended = Math.min(8, state.player.maxHp - state.player.hp);
-  if (mended > 0) state.player.hp += mended;
-  state.log.push('Quest done. Now get home — the way back will not be the way up.');
-  if (mended > 0) state.log.push(`The quest's warmth steadies you (+${mended}).`);
-  changePass(state);
-}
-
-/** Every living enemy takes its turn: close, charge, or strike. */
-function moveEnemies(state, lines) {
-  const p = state.player;
-  const occupied = new Set(state.enemies.filter((e) => !e.dead).map((e) => `${e.x},${e.y}`));
-  for (const e of state.enemies) {
-    if (e.dead || state.over) continue;
-    const dist = Math.abs(e.x - p.x) + Math.abs(e.y - p.y);
-    if (dist === 1) {
-      lines.push(...strikePlayer(state, e));
-      if (state.over) return;
-      continue;
-    }
-    if (dist > e.range || !enemyWillApproach(e, state)) {
-      // Out of sight, the mountain still lives: drift a step now and then, so no
-      // foe ever camps the one tile of a doorway forever.
-      if (state.rng.chance(0.5)) {
-        occupied.delete(`${e.x},${e.y}`);
-        const [dx, dy] = state.rng.pick(DIRS);
-        const nx = e.x + dx;
-        const ny = e.y + dy;
-        const t = state.grid[ny]?.[nx];
-        if (t !== undefined && t !== T_WALL && t !== T_TREE && t !== T_CHASM && t !== T_SCREE
-          && !occupied.has(`${nx},${ny}`) && !(nx === p.x && ny === p.y)) {
-          e.x = nx;
-          e.y = ny;
-        }
-        occupied.add(`${e.x},${e.y}`);
-      }
-      continue;
-    }
-    occupied.delete(`${e.x},${e.y}`);
-    // Goats charge straight when they have a clear run; the rest close greedily.
-    let steps = 1;
-    if (e.kind === 'goat' && (e.x === p.x || e.y === p.y) && dist >= 2 && dist <= 4) steps = 2;
-    for (let s = 0; s < steps; s += 1) {
-      // Close in: the step that leaves the least distance wins, and where two steps
-      // tie, the one that cuts the wider gap wins — so a hunter closes the gap
-      // instead of shadowing you sideways, step for step.
-      let best = null;
-      let bestDist = Math.abs(e.x - p.x) + Math.abs(e.y - p.y);
-      let bestWide = Math.max(Math.abs(e.x - p.x), Math.abs(e.y - p.y));
-      for (const [dx, dy] of DIRS) {
-        const nx = e.x + dx;
-        const ny = e.y + dy;
-        const t = state.grid[ny]?.[nx];
-        if (t === undefined || t === T_WALL || t === T_TREE || t === T_CHASM || t === T_SCREE) continue;
-        if (occupied.has(`${nx},${ny}`)) continue;
-        if (nx === p.x && ny === p.y) continue;
-        const d = Math.abs(nx - p.x) + Math.abs(ny - p.y);
-        const wide = Math.max(Math.abs(nx - p.x), Math.abs(ny - p.y));
-        if (d < bestDist || (d === bestDist && wide < bestWide)) { bestDist = d; bestWide = wide; best = [nx, ny]; }
-      }
-      if (!best) break;
-      e.x = best[0];
-      e.y = best[1];
-      occupied.add(`${e.x},${e.y}`);
-      if (Math.abs(e.x - p.x) + Math.abs(e.y - p.y) === 1) {
-        lines.push(...strikePlayer(state, e));
-        if (state.over) return;
-        break;
-      }
-    }
-    occupied.add(`${e.x},${e.y}`);
+  /** A stable snapshot for the determinism test: two runs of one seed must match byte for byte. */
+  function snapshot() {
+    const foes = state.enemies.map((e) => `${e.kind}@${e.x},${e.y}:${e.hp}`).join('|');
+    const gear = Object.entries(state.gear).filter(([, v]) => v).map(([k]) => k).join(',');
+    return JSON.stringify({
+      seed, quest: state.quest, turns: state.turns, hp: state.hp,
+      x: state.player.x, y: state.player.y, kills: state.kills,
+      questDone: state.questDone, over: state.over, won: state.won,
+      outcome: state.outcome, draughts: state.draughts, gear, foes,
+      itemsLeft: state.items.length, logTail: state.log.slice(-3),
+    });
   }
-}
 
-/** Reset a world to its first turn, rebuilding from the same seed. */
-export function resetWorld(state) {
-  const fresh = createWorld(createRandom(state.seed), state.seed);
-  for (const key of Object.keys(fresh)) state[key] = fresh[key];
+  return { state, step, reset, autopilotAction, snapshot, regionAt, regionName, tileAt };
 }

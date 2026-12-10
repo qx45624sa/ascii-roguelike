@@ -1,74 +1,101 @@
-// The shape of the mountain: a seeded pass of nine connected regions, and the numbers the
-// rules run on. Nothing here touches the DOM: the world is pure data the renderer paints.
-export const MAP_W = 78;
-export const MAP_H = 42;
-export const REGION_COLS = 3;
-export const REGION_ROWS = 3;
-export const REGION_W = 26;
-export const REGION_H = 14;
+// Every tuning number and colour in one place. The mountain is one grid, 72 columns by
+// 26 rows, drawn as monospace ASCII on a 1280x720 canvas; nothing below depends on the
+// window size, so the headless test and the browser render the same game.
 
-// Tiles. Walls and trees block movement; scree needs boots, chasm needs rope, snow bites
-// without a cloak. The trail is the old path; the pass is what changes on the way back.
-export const T_WALL = '#';
-export const T_FLOOR = '.';
-export const T_TRAIL = ',';
-export const T_TREE = 'T';
-export const T_STREAM = '~';
-export const T_SCREE = '^';
-export const T_CHASM = '=';
-export const T_SNOW = '*';
-export const T_DOOR = 'D';
-export const T_SIGN = 'Y';
-export const T_SHRINE = '?';
-export const T_RELIC = '$';
-export const T_ALTAR = 'A';
-export const T_LAIR = 'W';
-export const T_START = 'S';
+export const COLS = 72;
+export const ROWS = 26;
 
-// The adventurer and what they carry.
-export const PLAYER_GLYPH = '@';
-export const PLAYER_HP = 30;
-export const PLAYER_ATK = 5;
-export const PLAYER_ATK_SCREE = 1; // high ground: standing on scree hits harder
-export const DRAUGHT_HEAL = 10;
+/** Pixels per map cell in the browser render. */
+export const CELL = { w: 16, h: 20 };
+/** Top-left corner of the map on the 1280x720 canvas. */
+export const MAP_ORIGIN = { x: 16, y: 56 };
 
-// Quests, one per seed.
-export const QUEST_RELIC = 'relic';
-export const QUEST_CURSE = 'curse';
-export const QUEST_BEAST = 'beast';
-export const QUEST_NAMES = {
-  [QUEST_RELIC]: 'Recover the Sun Relic',
-  [QUEST_CURSE]: 'Break the Stone Curse',
-  [QUEST_BEAST]: 'Drive out the Pale Beast',
+/** The nine regions, in the order the pass climbs them: a serpentine chain from Home
+ *  (bottom-left) to the Summit (top-right). Each entry names its cell in the 3x3 grid
+ *  of region bands: [row band, column band]. */
+export const REGIONS = [
+  { id: 1, name: 'Home', band: [2, 0] },
+  { id: 2, name: 'Foothills', band: [2, 1] },
+  { id: 3, name: 'Pinewood', band: [2, 2] },
+  { id: 4, name: 'Dark Caves', band: [1, 2] },
+  { id: 5, name: 'Old Shrine', band: [1, 1] },
+  { id: 6, name: 'The Chasm', band: [1, 0] },
+  { id: 7, name: 'Scree Slope', band: [0, 0] },
+  { id: 8, name: 'Snowfield', band: [0, 1] },
+  { id: 9, name: 'Summit', band: [0, 2] },
+];
+
+/** Column bands and row bands of the 3x3 region grid, in tiles. */
+export const BAND_COLS = [0, 24, 48, 72];
+export const BAND_ROWS = [0, 8, 17, 26];
+
+/** The three quests; the seed picks exactly one. */
+export const QUESTS = {
+  relic: { key: 'relic', name: 'Recover the Sky Relic', target: 'the Sky Relic on the Summit' },
+  curse: { key: 'curse', name: 'Break the Mountain Curse', target: 'the cursed shrine on the Summit' },
+  beast: { key: 'beast', name: 'Drive Out the Beast', target: 'the beast denning on the Summit' },
 };
 
-// Gear: what it is, where it lies, what it opens.
-export const GEAR_TORCH = 'torch';
-export const GEAR_ROPE = 'rope';
-export const GEAR_BOOTS = 'boots';
-export const GEAR_CLOAK = 'cloak';
-export const GEAR_LABELS = {
-  [GEAR_TORCH]: 'Torch — wolves keep their distance',
-  [GEAR_ROPE]: 'Rope — cross the chasm',
-  [GEAR_BOOTS]: 'Climbing boots — cross the scree',
-  [GEAR_CLOAK]: 'Warm cloak — the snow cannot bite',
+/** Gear, in the order the pass demands it: each gates one danger further up. */
+export const GEAR = {
+  torch: { key: 'torch', name: 'Torch', glyph: 't', region: 3, gates: 'the dark caves' },
+  rope: { key: 'rope', name: 'Rope', glyph: 'r', region: 5, gates: 'the chasm' },
+  boots: { key: 'boots', name: 'Boots', glyph: 'b', region: 6, gates: 'the scree ice' },
+  cloak: { key: 'cloak', name: 'Cloak', glyph: 'c', region: 7, gates: 'the snowfield' },
 };
 
-// Canvas: the map is 78x42 cells; the panel on the right carries the quest, clue, gear
-// and log so the judge can read the whole game at a glance.
-export const CELL_W = 14;
-export const CELL_H = 18;
-export const TOP_BAR_H = 28;
-export const PANEL_W = 172;
-export const CANVAS_W = 8 + MAP_W * CELL_W + 8 + PANEL_W;
-export const CANVAS_H = TOP_BAR_H + MAP_H * CELL_H + 8;
+/** The player. */
+export const PLAYER = { hp: 34, atk: 5, draughts: 2, draughtHeal: 12, lowHp: 14 };
 
-export const BEST_KEY = 'when-the-mountain-calls-best';
-export const STEP = 1; // one keyboard turn per step
+/** Enemies: glyph, hit points, attack, chase range, and the regions they haunt. */
+export const FOES = {
+  wolf: { glyph: 'w', name: 'wolf', hp: 6, atk: 2, range: 6, regions: [2, 3, 4] },
+  bandit: { glyph: 'b', name: 'bandit', hp: 10, atk: 3, range: 6, regions: [5, 6] },
+  wraith: { glyph: 'W', name: 'wraith', hp: 8, atk: 3, range: 7, regions: [8, 9] },
+  beast: { glyph: 'B', name: 'the Beast', hp: 14, atk: 4, range: 8, regions: [9] },
+};
 
-/** Which of the nine regions a tile belongs to (1 to 9, row-major). */
-export function regionOf(x, y) {
-  const col = Math.min(2, Math.max(0, Math.floor(x / REGION_W)));
-  const row = Math.min(2, Math.max(0, Math.floor(y / REGION_H)));
-  return row * 3 + col + 1;
-}
+/** Foes per region, by kind: how many of each the pass holds (seeded placement). */
+export const FOE_COUNTS = { wolf: 5, bandit: 4, wraith: 2 };
+
+/** A run ends after this many turns without an outcome (a safety net, never reached). */
+export const TURN_CAP = 4000;
+
+/** Healing when the quest is completed, and the draughts the pass hides. */
+export const QUEST_HEAL = 8;
+export const DRAUGHT_SPOTS = [3, 5, 7];
+
+/** Where the best run is kept between visits (this browser only). */
+export const BEST_KEY = 'when-the-mountain-calls.best';
+
+export const PALETTE = {
+  backdrop: '#0d1117',
+  topbar: '#161d27',
+  panel: '#1b2432',
+  panelEdge: '#3a4a63',
+  text: '#e8eef7',
+  muted: '#93a1b5',
+  dim: '#5b6b80',
+  gold: '#f2c94c',
+  green: '#7dd87d',
+  red: '#e5534b',
+  blue: '#6cb6ff',
+  amber: '#e8a33d',
+  snow: '#cfe3f5',
+  rock: '#8d97a8',
+  grass: '#6f9e5f',
+  dark: '#232c3d',
+  ice: '#9fd8e8',
+  chasm: '#0a0e14',
+  hearth: '#ff9d5c',
+  player: '#ffd75e',
+  wolf: '#b0b8c8',
+  bandit: '#e08a5c',
+  wraith: '#b48ce8',
+  beast: '#ff6b5e',
+  relic: '#ffe98a',
+  shrine: '#c9a7ff',
+  signpost: '#d8b25c',
+};
+
+export const FONT = '"IBM Plex Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace';

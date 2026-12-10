@@ -1,12 +1,13 @@
-// Boot and the one loop: one keypress is one turn, and the world answers it. The game
-// moves between four screens: title, play, paused and the run's end.
+// Boot and the one loop: the game is turn-based, so each queued keypress is one turn
+// and the world only moves when the player does. The game moves between four screens:
+// title, play, paused and game over.
 //
 // ?seed=N fixes the mountain. ?shot=start|play|return|end (with &seed=N) stages that
-// scene instead of running the loop, paints it twice and sets window.__shotReady.
+// scene instead of running the loop, paints it twice and sets window.__shotReady for a
+// screenshot.
 import { BEST_KEY } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, resetWorld, stepTurn } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, ACTION_QUAFF, createInput } from './input.js';
+import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
+import { ACTION_CONFIRM, ACTION_DRINK, ACTION_PAUSE, ACTION_WAIT, createInput } from './input.js';
 import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 import { stageShot } from './shots.js';
 
@@ -17,7 +18,7 @@ const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() 
 
 const canvas = document.getElementById('game');
 const status = document.getElementById('status');
-const world = createWorld(createRandom(seed), seed);
+const world = createWorld(seed);
 const renderer = createRenderer(canvas);
 
 function readBest() {
@@ -40,7 +41,7 @@ function runShot(name) {
   const scene = stageShot(name, world);
   let painted = 0;
   function paint() {
-    renderer.draw(world, scene.screen, scene.best);
+    renderer.draw(world.state, scene.screen, scene.best);
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -49,51 +50,71 @@ function runShot(name) {
 }
 
 function runGame() {
-  const input = createInput(canvas);
+  const input = createInput();
   let screen = SCREEN_TITLE;
   let best = readBest();
 
+  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
   function announce(message) {
     status.textContent = message;
   }
 
   function startGame() {
-    resetWorld(world);
+    world.reset();
     screen = SCREEN_PLAY;
-    announce('Playing. The mountain is listening.');
+    announce(`Playing. Seed ${world.state.seed}. ${world.state.questName}.`);
   }
 
   function endGame() {
     screen = SCREEN_OVER;
-    if (world.outcome === 'won' && (best === 0 || world.turns < best)) {
-      best = world.turns;
+    if (world.state.won && (best === 0 || world.state.turns < best)) {
+      best = world.state.turns;
       saveBest(best);
     }
-    announce(world.outcome === 'won' ? `Home! Quest done in ${world.turns} turns.` : `The run ends. ${world.cause}`);
+    announce(world.state.outcome);
   }
 
   function frame() {
     requestAnimationFrame(frame);
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) {
-      startGame();
-    } else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
+    const action = input.takeAction();
+    if (!action) {
+      renderer.draw(world.state, screen, best);
+      return;
     }
-    if (screen === SCREEN_PLAY) {
-      const { move, waited } = input.takeMove();
-      if (actions & ACTION_QUAFF) stepTurn(world, 0, 0, 'quaff');
-      else if (move[0] !== 0 || move[1] !== 0 || waited) stepTurn(world, move[0], move[1], null);
-      if (world.over) endGame();
+    if (action.type === ACTION_CONFIRM) {
+      if (screen === SCREEN_TITLE || screen === SCREEN_OVER) startGame();
+      else if (screen === SCREEN_PAUSED) {
+        screen = SCREEN_PLAY;
+        announce('Playing.');
+      }
+      renderer.draw(world.state, screen, best);
+      return;
     }
-    renderer.draw(world, screen, best);
+    if (action.type === ACTION_PAUSE) {
+      if (screen === SCREEN_PLAY) {
+        screen = SCREEN_PAUSED;
+        announce('Paused.');
+      } else if (screen === SCREEN_PAUSED) {
+        screen = SCREEN_PLAY;
+        announce('Playing.');
+      }
+      renderer.draw(world.state, screen, best);
+      return;
+    }
+    if (screen !== SCREEN_PLAY) {
+      renderer.draw(world.state, screen, best);
+      return;
+    }
+    let events = 0;
+    if (action.type === ACTION_DRINK) events = world.step({ type: 'drink' });
+    else if (action.type === ACTION_WAIT) events = world.step({ type: 'wait' });
+    else if (action.type === 'move') events = world.step({ type: 'move', dx: action.dx, dy: action.dy });
+    if (events & EVENT_OVER) endGame();
+    else if (events & EVENT_HIT) announce(world.state.log[world.state.log.length - 1] ?? '');
+    renderer.draw(world.state, screen, best);
   }
 
-  // Leaving the tab pauses a running game rather than letting the mountain move unseen.
+  // Leaving the tab pauses a running game rather than letting the mountain wait unseen.
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && screen === SCREEN_PLAY) {
       screen = SCREEN_PAUSED;
@@ -101,7 +122,7 @@ function runGame() {
     }
   });
 
-  announce('When the Mountain Calls. Press Enter or click to climb.');
+  announce('When the Mountain Calls. Press Space or click to climb.');
   requestAnimationFrame(frame);
 }
 
