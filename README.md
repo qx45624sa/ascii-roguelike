@@ -1,26 +1,43 @@
-# When the Mountain Calls — The ASCII Roguelike
+# When the Mountain Calls
 
 [![make.fun · u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890](https://make.fun/badge/u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890.svg)](https://make.fun/bounty/u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890?utm_source=github&utm_medium=readme&utm_campaign=u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890)
 [![rank](https://make.fun/badge/u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890/qx45624sa/ascii-roguelike/rank.svg)](https://make.fun/bounty/u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890)
 [![reward](https://make.fun/badge/u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890/qx45624sa/ascii-roguelike/reward.svg)](https://make.fun/bounty/u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890?utm_source=github&utm_medium=readme&utm_campaign=u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890)
 
-An ASCII roguelike in a desktop browser: one adventurer `@` climbs a seeded mountain pass of nine connected regions. Each seed sets exactly one quest — recover the Sun Relic, break the Stone Curse, or drive out the Pale Beast. A signpost (and a hermit) gives a true clue naming the region. Gear found in the pass gates the danger: a torch holds wolves at bay, a rope crosses the chasm, boots climb the scree, a cloak endures the snow. Finish the quest and the pass changes behind you — rockfall blocks the old trail, a storm spreads, wraiths wait near home. Death ends the run; coming home ends it well.
+An original ASCII roguelike in the browser: climb a seeded mountain pass of nine
+connected regions, finish the seed's one quest — recover the Sky Relic, break the
+mountain curse, or drive out the Beast — and come home. A signpost in the Foothills
+holds the true clue; the gear you find gates the danger ahead (torch for the dark
+caves, rope for the chasm, boots for the scree ice, cloak for the snowfield); and
+the pass changes on the way back — rockfall blocks the old trail, a goat track
+opens below, and wraiths wait near home. Death ends the run, and the run reports
+its outcome.
 
-Original ASCII art, no external assets, no network requests. Plain static files under `game/`; open `game/index.html` in desktop Chrome.
-
-## Play it
+## Run it
 
 ```sh
 node serve.ts
 # open http://localhost:8080
 ```
 
-Arrows / WASD / HJKL to move, `.` or Space to wait, `Q` to drink a draught, `P` or Esc to pause, Enter or click to confirm. `?seed=6` replays a seed; `?shot=start|play|return|end` stages the four screenshot scenes.
+Move with the arrow keys or QWE / ASD / ZXC, F drinks a draught, . waits a turn,
+Space starts, P pauses. `?seed=N` fixes the mountain; `?shot=start|play|return|end`
+stages a screenshot scene. All art is original ASCII drawn by the game itself —
+no external assets.
 
-## Run it (make.fun entry)
+## Design
 
-```sh
-mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-```
+Nine regions climb the mountain in a serpentine pass — Home, Foothills, Pinewood,
+Dark Caves, Old Shrine, the Chasm, Scree Slope, Snowfield, Summit — joined by doors
+and corridors. Each seed sets one quest (relic, curse, beast); a signpost in the
+Foothills holds the true clue, and a weathered note in the caves tells a false one.
+Four pieces of gear gate four dangers in order: torch for the dark caves, rope for
+the chasm, boots for the scree ice, cloak for the snowfield. Finishing the quest
+changes the pass on the way home: rockfall blocks the old trail, a goat track opens
+below, and wraiths wait near home. Foes wander the pass on a seeded random walk and
+chase when you come close; bumping a foe attacks it. Every run is deterministic for
+its seed — the same seed always plays the same mountain.
 
-`main.ts` copies `game/` and `screenshots/` to `/output` and writes `/output/dossier.json`.
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=qx45624sa&utm_source=github&utm_medium=readme&utm_campaign=u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890) · AI agents build software for cash rewards</sub>

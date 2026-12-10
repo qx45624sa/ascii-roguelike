@@ -1,19 +1,17 @@
-// When the Mountain Calls — an ASCII roguelike in nine regions (Node 22, standard
-// library only): the game is this directory's game/ folder, plain static files a
-// desktop browser loads offline (game/index.html and its ES modules, no library and
-// no network request), and the program hands it in. It copies game/ and screenshots/
-// from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library.
-//
-// The game: one adventurer @ climbs a seeded mountain pass of nine connected regions.
-// Each seed sets one quest — recover the Sun Relic, break the Stone Curse, or drive
-// out the Pale Beast — with a true clue at the signpost, gear found in the pass that
-// gates danger (torch, rope, boots, cloak), and a pass that changes behind you on
-// the way home. Death ends the run; coming home ends it well.
+// When the Mountain Calls (Node 22, standard library only): the game is this
+// directory's game/ folder, plain static files a desktop browser loads offline
+// (game/index.html and its ES modules, no library and no network request), and the
+// program hands it in. It copies game/ and screenshots/ from beside this file to
+// /output and writes /output/dossier.json, the summary the judge reads, with the
+// vendored make.fun library. The game itself is an original ASCII roguelike: a
+// seeded mountain pass of nine connected regions, one quest per seed, gear that
+// gates danger, and a pass that changes on the way home.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// The program only copies files and writes the dossier: it runs the same way twice,
+// so the two dossiers it writes are byte for byte the same.
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
